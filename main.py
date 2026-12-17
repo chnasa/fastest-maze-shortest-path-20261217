@@ -4,14 +4,16 @@ Reads the single /input/<id>.in file (mazes separated by one empty line,
 no count/header), writes one shortest-path length (or -1) per maze to
 /output/<id>.out.
 
-Per maze a cheap sampled policy picks the search that wins for that shape:
+Per maze a cheap policy (exact open-cell share, Manhattan distance, a
+long-wall-run scan) picks the search that wins for that shape:
 - bitset BFS over Python ints (one level per bigint shift/or) when the maze
   is open enough that the path should stay near the Manhattan distance,
-  with a level cap so long corridors never blow up;
+  with a level cap and a thin-frontier probe so long corridors in either
+  orientation never blow up;
 - bidirectional BFS (expand the smaller frontier) as insurance for
   percolation / no-path / interior-endpoint mazes, and after a bitset cap;
 - plain unidirectional level BFS over a padded bytearray otherwise
-  (perfect mazes, serpentines, open grids), which measured fastest there.
+  (perfect mazes, serpentines), which measured fastest there.
 Grids keep stride = cols+1 with the newline column turned into a wall, so
 moves never wrap a row edge; a padded wall row top and bottom stops
 negative-index wraps. An isolated S or E answers -1 immediately.
@@ -87,6 +89,15 @@ def _bi(m, st, s, e):
     return best
 
 def _bit(m, st, s, e, cap):
+    # Returns the distance, -1 if unreachable, None if the level cap was hit
+    # (path far beyond Manhattan: caller falls back to bidirectional BFS),
+    # or -2 if the frontier stays thin (a corridor maze in either
+    # orientation, where bigint levels cost far more than cell BFS:
+    # caller falls back to unidirectional BFS).  In open/random mazes the
+    # frontier grows roughly linearly with depth early on, so a frontier
+    # narrower than d/3 at depth 64/192 is a reliable corridor signal;
+    # the depth-384 probe uses d/6 because a healthy wavefront in a
+    # bounded grid legitimately shrinks once past halfway to the target.
     remaining = int(m.translate(T_BIT), 2)
     L = len(m)
     frontier = 1 << (L - 1 - s)
@@ -98,6 +109,10 @@ def _bit(m, st, s, e, cap):
             return d
         if d >= cap:
             return None
+        if d in (64, 192) and frontier.bit_count() * 3 < d:
+            return -2
+        if d == 384 and frontier.bit_count() * 6 < d:
+            return -2
         frontier = ((frontier << 1) | (frontier >> 1) | (frontier << st) | (frontier >> st)) & remaining
         remaining ^= frontier
         d += 1
@@ -120,18 +135,34 @@ def solve(m):
     if n < 3000 or rows <= 2 or cols <= 2:
         return _uni(m, st, s, e)
     manh = abs(s // st - e // st) + abs(s % st - e % st)
-    # sampled wall share (bytes.count over the whole maze is slow when walls are many)
-    sample = m[::17]
-    open_share = 1 - sample.count(35) / len(sample) - 1 / st
-    if open_share >= 0.64 and manh <= 1250 * open_share:
-        # sampled horizontal run length from a contiguous slice
-        chunk = m[n // 2:n // 2 + 16384]
-        runs = chunk.count(b'#.') * n / len(chunk) + rows
-        if open_share * n <= 12 * runs:
+    # Exact open-cell share: bytes.count is a C scan (~0.1 ms even at
+    # 400k cells), cheap enough that sampling error near the policy
+    # thresholds below is not worth taking.
+    open_share = 1 - m.count(35) / n - 1 / st
+    # Bitset cost grows with levels x grid bits, cell BFS with open cells;
+    # measured crossover is near manh ~= 1700 * open_share (bitset roughly
+    # halves unidirectional time well below it, ties at it).
+    if open_share >= 0.64 and manh <= 1700 * open_share:
+        # A long interior wall run means serpentine/spiral/room walls:
+        # the path can dwarf Manhattan while bigint levels stay pricey,
+        # so skip bitset there (border rows excluded: a walled frame
+        # around an open interior is still bitset-friendly).  Vertical
+        # corridors have no horizontal run; _bit's thin-frontier probe
+        # catches those and hands back to unidirectional BFS.
+        if b'#' * 32 not in m[st:-st]:
             r = _bit(m, st, s, e, manh + manh // 2 + 60)
-            if r is not None:
+            if r is None:
+                return _bi(m, st, s, e)  # path >> Manhattan or none: bidirectional insurance
+            if r != -2:
                 return r
-            return _bi(m, st, s, e)  # path >> Manhattan or none: bidirectional insurance
+            # Thin frontier: a corridor maze (long open runs) is fastest
+            # unidirectional, but a percolation maze (short runs, path may
+            # not exist) is where bidirectional insurance pays off.
+            chunk = m[n // 2:n // 2 + 16384]
+            runs = chunk.count(b'#.') * n / len(chunk) + rows
+            if open_share * n <= 6 * runs:
+                return _bi(m, st, s, e)
+            return _uni(m, st, s, e)
     if open_share >= 0.64:
         return _uni(m, st, s, e)  # open grid / long corridors: unidirectional wins
     # bidirectional when percolation/no-path insurance or interior endpoints
